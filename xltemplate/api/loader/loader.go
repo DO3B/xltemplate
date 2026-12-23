@@ -20,27 +20,32 @@ import (
 // the remote bases will all be root-only restricted.
 func NewLoader(
 	lr LoadRestrictorFunc,
-	target string, fSys filesys.FileSystem) (*FileLoader, error) {
+	target string, fSys filesys.FileSystem,
+) (*FileLoader, error) {
 	repoSpec, err := git.NewRepoSpecFromURL(target)
 	if err == nil {
 		// The target qualifies as a remote git target.
 		return newLoaderAtGitClone(
 			repoSpec, fSys, nil, git.ClonerUsingGitExec)
 	}
+
 	var root filesys.ConfirmedDir
+
 	cleanedTarget := target
 	if !fSys.IsDir(target) {
 		if !IsRemoteFile(target) {
 			cleanedTarget = filepath.Base(target)
 		}
+
 		root, _, err = fSys.CleanedAbs(target)
 	} else {
 		root, err = filesys.ConfirmDir(fSys, target)
 	}
 
 	if err != nil {
-		return nil, errors.WrapPrefixf(err, ErrRtNotDir.Error()) //nolint:govet
+		return nil, errors.WrapPrefixf(err, "%s", ErrRtNotDir.Error())
 	}
+
 	return newLoaderAtConfirmedDir(
 		lr, root, fSys, nil, git.ClonerUsingGitExec, cleanedTarget), nil
 }

@@ -1,19 +1,20 @@
+// Package utils provides shared helper utilities for xltemplate.
 package utils
 
 import (
-	"bufio"
-	"bytes"
 	"log/slog"
 	"strings"
 )
 
+// NoValueScan logs a warning for each line in result that contains "<no value>".
 func NoValueScan(result string) {
-	scanner := bufio.NewScanner(bytes.NewBufferString(result))
 	lineIndex := 1
-	for scanner.Scan() {
-		if strings.Contains(scanner.Text(), "<no value>") {
-			slog.Warn("<no value> detected", "line", lineIndex, "text", scanner.Text())
+
+	for line := range strings.SplitSeq(result, "\n") {
+		if strings.Contains(line, "<no value>") {
+			slog.Warn("<no value> detected", "line", lineIndex, "text", line)
 		}
+
 		lineIndex++
 	}
 }

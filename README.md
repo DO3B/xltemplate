@@ -26,8 +26,16 @@ XLTemplate is a Go-based templating engine designed for managing and processing 
 
 The primary template file that `xltemplate` processes is defined by the `source` field in the `xltemplate.yaml` configuration file. `xltemplate` supports two main types of sources:
 
--   **Git Repositories:** You can specify a template file directly from a Git repository by providing a URL. The URL format allows you to specify a path to a file within the repository, and optionally a specific branch, tag, or commit hash using the `?ref=` query parameter.
-    *Example:* `https://github.com/user/repo///path/to/template.tmpl?ref=main`
+-   **Git Repositories:** You can specify a template file directly from a Git repository by providing a URL. Use `//` (or `///`) to separate the repository URL from the path inside the repository.
+    - Supported URL formats:
+        - HTTPS/HTTP: `https://github.com/user/repo///path/to/template.tmpl?ref=main`
+        - SSH / SCP-style: `git@github.com:user/repo.git/path/to/template.tmpl` or `ssh://git@github.com/user/repo.git/path/to/template.tmpl`
+        - Azure DevOps (`_git/` delimiter): `https://user@dev.azure.com/org/project/_git/repo/path/to/template.tmpl`
+        - Local Git repo (`file://`): `file:///path/to/repo//path/to/template.tmpl`
+    - Supported query parameters:
+        - `ref` or `version`: Branch, tag, or commit reference (`ref` takes precedence if both are set).
+        - `timeout`: Git command timeout as integer seconds (e.g. `45`) or Go duration (e.g. `2m`). Defaults to `27s`.
+        - `submodules`: Boolean indicating whether to clone submodules (`true` by default).
 -   **Local File System:** Templates can also be loaded from your local file system. Simply provide a relative or absolute path to the template file.
     *Example:* `path/to/your/template.tmpl` or `/abs/path/to/template.tmpl`
 
@@ -47,7 +55,7 @@ Variables allow you to customize your templates by injecting dynamic data. They 
         enabled: false
     ```
 -   **Usage in Templates:** Variables are accessed in your Go templates using dot notation (e.g., `{{ .projectName }}`, `{{ .version }}`, `{{ range .features }}{{ .name }}{{ end }}`).
--   **Includes:** The variables file can also contain a special `:includes` key. This key takes a list of other YAML file paths that will be merged into the main variables structure, allowing for better organization and reuse of common variable definitions.
+-   **Includes:** The variables file can also contain a special `:includes` key. This key takes a list of other YAML file paths that will be merged into the main variables structure, allowing for better organization and reuse of common variable definitions. Values defined in the main variables file take precedence over values from included files.
 
 ### 3. Patterns (Template Libraries)
 
@@ -78,11 +86,20 @@ These core concepts work together to allow `xltemplate` to fetch, process, and r
 
 ## Installation
 
+### Prerequisites
+
+- **Go 1.27+** (when building from source)
+- **Git** (required when loading `source` or `patterns` from Git repositories)
+
 You can install XLTemplate in the following ways:
 
-### 1. Build from Source
+### 1. Pre-built Binaries
 
-Ensure you have Go installed on your system. From the root of the cloned repository:
+Download pre-built archives for Linux, macOS, and Windows (`amd64` and `arm64`) from the [GitHub Releases](https://github.com/DO3B/xltemplate/releases) page.
+
+### 2. Build from Source
+
+Ensure you have Go 1.27+ installed on your system. From the root of the cloned repository:
 
 ```bash
 # To install the binary to your GOPATH/bin
@@ -261,6 +278,70 @@ Trigger <no value> warning
 ```
 
 This output is the result of processing `sample/demo.tmpl` with the variables from `sample/variables.yaml` (and `sample/common.yaml`) and the library templates from `sample/lib/` (including `sample/lib/recurse/authors.tmpl`). The undefined `{{.missing}}` variable in `demo.tmpl` produces the `Trigger <no value> warning` line and logs a warning during execution.
+
+## Development & Testing
+
+This repository uses [Aqua](https://aquaproj.github.io/) for declarative CLI tool management (`aqua.yaml`), [Task](https://taskfile.dev/) as the task runner (`Taskfile.yml`), [golangci-lint](https://golangci-lint.run/) for formatting and linting (`.golangci.yml`), and [Lefthook](https://lefthook.dev/) for git hooks (`lefthook.yml`).
+
+```bash
+# Install pinned CLI tools (task, golangci-lint, goreleaser, lefthook, govulncheck)
+aqua i
+
+# Install git hooks (pre-commit, commit-msg, pre-push)
+task hooks:install
+
+# List all available tasks
+task --list
+
+# Run vet, lint, test, and security audit
+task check
+
+# Common individual tasks
+task fmt             # Format code with golangci-lint and run go vet
+task lint            # Run golangci-lint
+task vet             # Run go vet
+task test:race       # Run tests with race detector and shuffled order
+task test:coverage   # Show per-function test coverage summary
+task hooks:validate  # Validate lefthook configuration
+```
+
+Or run the standard Go commands directly from the repository root:
+
+```bash
+go vet do3b/xltemplate/...
+go test -race -shuffle=on -count=1 -coverprofile=coverage.out do3b/xltemplate/...
+go tool cover -func=coverage.out
+```
+
+### Git Hooks (Lefthook)
+
+- **`pre-commit`** (in `xltemplate/`): formats staged Go files (`golangci-lint fmt`), runs `go vet ./...`, and lints changes (`golangci-lint run --new-from-rev=HEAD ./...`).
+- **`pre-push`** (in `xltemplate/`): runs `go test -shuffle=on -count=1 ./...` and verifies `go mod tidy` leaves `go.mod`/`go.sum` clean.
+- **`commit-msg`**: formats and lints commit messages with [`gotmojify`](https://github.com/DO3B/gotmojify) (`gotmojify --edit --lint`).
+
+Required local tools for the hooks: `lefthook`, `golangci-lint` (v2), and `gotmojify` (`lefthook` and `golangci-lint` are pinned in `aqua.yaml`).
+
+## Project Structure
+
+```text
+.
+├── .github/workflows/          # CI build, GoReleaser, and release-please workflows
+├── sample/                     # Sample configuration, variables, template, and pattern library
+├── xltemplate/                 # Main Go module (do3b/xltemplate)
+│   ├── main.go                 # Entry point
+│   ├── cmd/                    # Cobra CLI commands (root, build, version)
+│   └── api/
+│       ├── git/                # Git URL parsing (RepoSpec) and cloning
+│       ├── loader/             # Local, HTTP, and Git resource loaders
+│       ├── templateengine/     # Go text/template rendering with Sprig and include
+│       └── utils/              # Slice helpers, timeout errors, and <no value> scanner
+├── .golangci.yml               # golangci-lint v2 configuration (excludes archives/)
+├── Taskfile.yml                # Task runner targets (build, test, lint, fmt, vet, audit, hooks, release)
+├── aqua.yaml                   # Pinned CLI tool versions for Aqua
+├── go.work                     # Go workspace file (Go 1.27.5)
+├── lefthook.yml                # Lefthook git hooks configuration
+└── README.md
+```
 
 ## Contributing
 

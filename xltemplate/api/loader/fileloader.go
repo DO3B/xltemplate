@@ -4,6 +4,8 @@
 package loader
 
 import (
+	"context"
+	"do3b/xltemplate/api/git"
 	"fmt"
 	"io"
 	"log"
@@ -11,8 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-
-	"do3b/xltemplate/api/git"
+	"time"
 
 	"sigs.k8s.io/kustomize/kyaml/errors"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
@@ -105,6 +106,7 @@ type FileLoader struct {
 	// Used to clean up, as needed.
 	cleaner func() error
 
+	// FilePath is the target filename relative to Root when the loader points at a file.
 	FilePath string
 }
 
@@ -114,6 +116,7 @@ func (fl *FileLoader) Repo() string {
 	if fl.repoSpec != nil {
 		return fl.repoSpec.Dir.String()
 	}
+
 	return ""
 }
 
@@ -123,13 +126,16 @@ func (fl *FileLoader) Root() string {
 	return fl.root.String()
 }
 
+// NewLoaderOrDie returns a FileLoader rooted at path or terminates the process on failure.
 func NewLoaderOrDie(
 	lr LoadRestrictorFunc,
-	fSys filesys.FileSystem, path string) *FileLoader {
+	fSys filesys.FileSystem, path string,
+) *FileLoader {
 	root, err := filesys.ConfirmDir(fSys, path)
 	if err != nil {
 		log.Fatalf("unable to make loader at '%s'; %v", path, err)
 	}
+
 	return newLoaderAtConfirmedDir(
 		lr, root, fSys, nil, git.ClonerUsingGitExec, "")
 }
@@ -138,7 +144,8 @@ func NewLoaderOrDie(
 func newLoaderAtConfirmedDir(
 	lr LoadRestrictorFunc,
 	root filesys.ConfirmedDir, fSys filesys.FileSystem,
-	referrer *FileLoader, cloner git.Cloner, filePath string) *FileLoader {
+	referrer *FileLoader, cloner git.Cloner, filePath string,
+) *FileLoader {
 	return &FileLoader{
 		loadRestrictor: lr,
 		root:           root,
@@ -163,6 +170,7 @@ func (fl *FileLoader) New(path string) (*FileLoader, error) {
 		if err = fl.errIfRepoCycle(repoSpec); err != nil {
 			return nil, err
 		}
+
 		return newLoaderAtGitClone(
 			repoSpec, fl.fSys, fl, fl.cloner)
 	}
@@ -170,16 +178,20 @@ func (fl *FileLoader) New(path string) (*FileLoader, error) {
 	if filepath.IsAbs(path) {
 		return nil, fmt.Errorf("new root '%s' cannot be absolute", path)
 	}
+
 	root, err := filesys.ConfirmDir(fl.fSys, fl.root.Join(path))
 	if err != nil {
-		return nil, errors.WrapPrefixf(err, ErrRtNotDir.Error()) //nolint:govet
+		return nil, errors.WrapPrefixf(err, "%s", ErrRtNotDir.Error())
 	}
+
 	if err = fl.errIfGitContainmentViolation(root); err != nil {
 		return nil, err
 	}
+
 	if err = fl.errIfArgEqualOrHigher(root); err != nil {
 		return nil, err
 	}
+
 	return newLoaderAtConfirmedDir(
 		fl.loadRestrictor, root, fl.fSys, fl, fl.cloner, ""), nil
 }
@@ -188,16 +200,19 @@ func (fl *FileLoader) New(path string) (*FileLoader, error) {
 // directory holding a cloned git repo.
 func newLoaderAtGitClone(
 	repoSpec *git.RepoSpec, fSys filesys.FileSystem,
-	referrer *FileLoader, cloner git.Cloner) (*FileLoader, error) {
+	referrer *FileLoader, cloner git.Cloner,
+) (*FileLoader, error) {
 	cleaner := repoSpec.Cleaner(fSys)
+
 	err := cloner(repoSpec)
 	if err != nil {
-		cleaner()
+		_ = cleaner()
 		return nil, err
 	}
+
 	root, f, err := fSys.CleanedAbs(repoSpec.AbsPath())
 	if err != nil {
-		cleaner()
+		_ = cleaner()
 		return nil, err
 	}
 
@@ -209,9 +224,11 @@ func newLoaderAtGitClone(
 	// check for this after cloning repo.
 	if !root.HasPrefix(repoSpec.CloneDir()) {
 		_ = cleaner()
+
 		return nil, fmt.Errorf("%q refers to directory outside of repo %q", repoSpec.AbsPath(),
 			repoSpec.CloneDir())
 	}
+
 	return &FileLoader{
 		// Clones never allowed to escape root.
 		loadRestrictor: RestrictionRootOnly,
@@ -226,11 +243,13 @@ func newLoaderAtGitClone(
 }
 
 func (fl *FileLoader) errIfGitContainmentViolation(
-	base filesys.ConfirmedDir) error {
+	base filesys.ConfirmedDir,
+) error {
 	containingRepo := fl.containingRepo()
 	if containingRepo == nil {
 		return nil
 	}
+
 	if !base.HasPrefix(containingRepo.CloneDir()) {
 		return fmt.Errorf(
 			"security; bases in kustomizations found in "+
@@ -238,6 +257,7 @@ func (fl *FileLoader) errIfGitContainmentViolation(
 				"but base '%s' is outside '%s'",
 			base, containingRepo.CloneDir())
 	}
+
 	return nil
 }
 
@@ -247,24 +267,29 @@ func (fl *FileLoader) containingRepo() *git.RepoSpec {
 	if fl.repoSpec != nil {
 		return fl.repoSpec
 	}
+
 	if fl.referrer == nil {
 		return nil
 	}
+
 	return fl.referrer.containingRepo()
 }
 
 // errIfArgEqualOrHigher tests whether the argument,
 // is equal to or above the root of any ancestor.
 func (fl *FileLoader) errIfArgEqualOrHigher(
-	candidateRoot filesys.ConfirmedDir) error {
+	candidateRoot filesys.ConfirmedDir,
+) error {
 	if fl.root.HasPrefix(candidateRoot) {
 		return fmt.Errorf(
 			"cycle detected: candidate root '%s' contains visited root '%s'",
 			candidateRoot, fl.root)
 	}
+
 	if fl.referrer == nil {
 		return nil
 	}
+
 	return fl.referrer.errIfArgEqualOrHigher(candidateRoot)
 }
 
@@ -280,9 +305,11 @@ func (fl *FileLoader) errIfRepoCycle(newRepoSpec *git.RepoSpec) error {
 			"cycle detected: URI '%s' referenced by previous URI '%s'",
 			newRepoSpec.Raw(), fl.repoSpec.Raw())
 	}
+
 	if fl.referrer == nil {
 		return nil
 	}
+
 	return fl.referrer.errIfRepoCycle(newRepoSpec)
 }
 
@@ -293,13 +320,16 @@ func (fl *FileLoader) Load(path string) ([]byte, error) {
 	if IsRemoteFile(path) {
 		return fl.httpClientGetContent(path)
 	}
+
 	if !filepath.IsAbs(path) {
 		path = fl.root.Join(path)
 	}
+
 	path, err := fl.loadRestrictor(fl.fSys, fl.root, path)
 	if err != nil {
 		return nil, err
 	}
+
 	return fl.fSys.ReadFile(path)
 }
 
@@ -308,22 +338,32 @@ func (fl *FileLoader) httpClientGetContent(path string) ([]byte, error) {
 	if fl.http != nil {
 		hc = fl.http
 	} else {
-		hc = &http.Client{}
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
-	resp, err := hc.Get(path)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)
 	if err != nil {
 		return nil, errors.Wrap(err)
 	}
-	defer resp.Body.Close()
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, errors.Wrap(err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
 	// response unsuccessful
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, err = git.NewRepoSpecFromURL(path)
 		if err == nil {
 			return nil, errors.Errorf("URL is a git repository")
 		}
+
 		return nil, fmt.Errorf("%w: status code %d (%s)", ErrHTTP, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
+
 	content, err := io.ReadAll(resp.Body)
+
 	return content, errors.Wrap(err)
 }
 

@@ -18,7 +18,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v7
       with:
-        go-version: 1.26.x
+        go-version: 1.27.x
       id: go
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
@@ -26,6 +26,10 @@ jobs:
       run: go mod download
       env:
         GOPROXY: https://proxy.golang.org
+    - name: Vet
+      run: go vet do3b/xltemplate/...
+    - name: Test
+      run: go test -v -cover do3b/xltemplate/...
     - name: Build
       run: |
         go build -v -o bin/xltemplate do3b/xltemplate

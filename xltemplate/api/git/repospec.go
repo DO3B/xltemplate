@@ -1,11 +1,12 @@
 // Copyright 2019 The Kubernetes Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package git parses Git repository URLs and clones remote repositories.
 package git
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -59,24 +60,27 @@ func (x *RepoSpec) CloneSpec() string {
 	return x.Host + x.RepoPath
 }
 
+// CloneDir returns the directory where the repository is cloned.
 func (x *RepoSpec) CloneDir() filesys.ConfirmedDir {
 	return x.Dir
 }
 
+// Raw returns the original unparsed repository specification string.
 func (x *RepoSpec) Raw() string {
 	return x.raw
 }
 
+// AbsPath returns the absolute path to the target subdirectory or file within the clone.
 func (x *RepoSpec) AbsPath() string {
 	return x.Dir.Join(x.KustRootPath)
 }
 
+// Cleaner returns a function that removes the cloned repository directory.
 func (x *RepoSpec) Cleaner(fSys filesys.FileSystem) func() error {
 	return func() error { return fSys.RemoveAll(x.Dir.String()) }
 }
 
 const (
-	refQuery         = "?ref="
 	gitSuffix        = ".git"
 	gitRootDelimiter = "_git/"
 	pathSeparator    = "/" // do not use filepath.Separator, as this is a URL
@@ -122,13 +126,16 @@ func NewRepoSpecFromURL(n string) (*RepoSpec, error) {
 	return repoSpec, nil
 }
 
-const allSegments = -999999
-const orgRepoSegments = 2
+const (
+	allSegments     = -999999
+	orgRepoSegments = 2
+)
 
 func defaultRepoPathLength(host string) int {
 	if strings.HasPrefix(host, fileScheme) {
 		return allSegments
 	}
+
 	return orgRepoSegments
 }
 
@@ -147,8 +154,9 @@ func parsePathParts(n string, defaultSegmentLength int) (string, string, error) 
 
 	// Validate the result
 	if !success || len(repoPath) == 0 {
-		return "", "", fmt.Errorf("failed to parse repo path segment")
+		return "", "", errors.Errorf("failed to parse repo path segment")
 	}
+
 	if kustRootPathExitsRepo(kustRootPath) {
 		return "", "", fmt.Errorf("url path exits repo: %s", n)
 	}
@@ -163,13 +171,14 @@ func tryExplicitMarkerSplit(n string) (string, string, bool) {
 	if gitRootIdx := strings.Index(n, gitRootDelimiter); gitRootIdx >= 0 {
 		gitRootPath := n[:gitRootIdx+len(gitRootDelimiter)]
 		subpathSegments := strings.Split(n[gitRootIdx+len(gitRootDelimiter):], pathSeparator)
+
 		return gitRootPath + subpathSegments[0], strings.Join(subpathSegments[1:], pathSeparator), true
 
 		// Look for a double-slash in the path, which if present separates the repo root from the kust path.
 		// It is a convention, not a real path element, so do not preserve it in the returned value.
 		// Example: https://github.com/org/repo//path/to/kustomozation/root
-	} else if repoRootIdx := strings.Index(n, "//"); repoRootIdx >= 0 {
-		return n[:repoRootIdx], n[repoRootIdx+2:], true
+	} else if before, after, ok := strings.Cut(n, "//"); ok {
+		return before, after, true
 
 		// Look for .git in the path, which if present is part of the directory name of the git repo.
 		// This means we want to grab everything up to and including that suffix
@@ -177,8 +186,10 @@ func tryExplicitMarkerSplit(n string) (string, string, bool) {
 	} else if gitSuffixIdx := strings.Index(n, gitSuffix); gitSuffixIdx >= 0 {
 		upToGitSuffix := n[:gitSuffixIdx+len(gitSuffix)]
 		afterGitSuffix := n[gitSuffixIdx+len(gitSuffix):]
+
 		return upToGitSuffix, afterGitSuffix, true
 	}
+
 	return "", "", false
 }
 
@@ -192,14 +203,17 @@ func tryDefaultLengthSplit(n string, defaultSegmentLength int) (string, string, 
 	} else if segments := strings.Split(n, pathSeparator); len(segments) >= defaultSegmentLength {
 		firstNSegments := strings.Join(segments[:defaultSegmentLength], pathSeparator)
 		rest := strings.Join(segments[defaultSegmentLength:], pathSeparator)
+
 		return firstNSegments, rest, true
 	}
+
 	return "", "", false
 }
 
 func kustRootPathExitsRepo(kustRootPath string) bool {
 	cleanedPath := filepath.Clean(strings.TrimPrefix(kustRootPath, string(filepath.Separator)))
 	pathElements := strings.Split(cleanedPath, string(filepath.Separator))
+
 	return len(pathElements) > 0 &&
 		pathElements[0] == filesys.ParentDir
 }
@@ -227,6 +241,7 @@ func parseQuery(query string) (string, time.Duration, bool) {
 	// depth is the desired git exec timeout. Can be specified by in a git URL
 	// with ?timeout=<duration>.
 	duration := defaultTimeout
+
 	if queryValue := values.Get("timeout"); queryValue != "" {
 		// Attempt to first parse as a number of integer seconds (like "61"),
 		// and then attempt to parse as a suffixed duration (like "61s").
@@ -240,6 +255,7 @@ func parseQuery(query string) (string, time.Duration, bool) {
 	// submodules indicates if git submodule cloning is desired. Can be
 	// specified by in a git URL with ?submodules=<bool>.
 	submodules := defaultSubmodules
+
 	if queryValue := values.Get("submodules"); queryValue != "" {
 		if boolValue, err := strconv.ParseBool(queryValue); err == nil {
 			submodules = boolValue
@@ -269,7 +285,8 @@ func extractHost(n string) (string, string, error) {
 	if scheme == fileScheme {
 		return scheme, username + n, nil
 	}
-	var host, rest = n, ""
+
+	host, rest := n, ""
 	if sepIndex := findPathSeparator(n, acceptSCP); sepIndex >= 0 {
 		host, rest = n[:sepIndex+1], n[sepIndex+1:]
 	}
@@ -283,6 +300,7 @@ func extractHost(n string) (string, string, error) {
 	if host == "" {
 		return "", "", errors.Errorf("failed to parse host segment")
 	}
+
 	return scheme + username + host, rest, nil
 }
 
@@ -295,10 +313,11 @@ func extractHost(n string) (string, string, error) {
 func ignoreForcedGitProtocol(n string) string {
 	n, found := trimPrefixIgnoreCase(n, "git::")
 	if found {
-		log.Println("Warning: Forcing the git protocol using the 'git::' URL prefix is not supported. " +
+		slog.Warn("Forcing the git protocol using the 'git::' URL prefix is not supported. " +
 			"Kustomize currently strips this invalid prefix, but will stop doing so in a future release. " +
 			"Please remove the 'git::' prefix from your configuration.")
 	}
+
 	return n
 }
 
@@ -306,7 +325,7 @@ func ignoreForcedGitProtocol(n string) string {
 // With this style, the scheme is not explicit and the path is delimited by a colon.
 // Strictly speaking the username is optional in SCP-like syntax, but Kustomize has always
 // required it for non-Github URLs.
-// Example: user@host.xz:path/to/repo.git/
+// Example: user@host.xz:path/to/repo.git/.
 func acceptSCPStyle(scheme, username string, isGithubURL bool) bool {
 	return scheme == "" && (username != "" || isGithubURL)
 }
@@ -317,7 +336,7 @@ func validateScheme(scheme string, acceptSCPStyle bool) error {
 	case "":
 		// Empty scheme is only ok if it's a Github URL or if it looks like SCP-style syntax
 		if !acceptSCPStyle {
-			return fmt.Errorf("failed to parse scheme")
+			return errors.Errorf("failed to parse scheme")
 		}
 	case sshScheme, fileScheme, httpsScheme, httpScheme:
 		// These are all supported schemes
@@ -326,13 +345,16 @@ func validateScheme(scheme string, acceptSCPStyle bool) error {
 		// unsupported schemes to begin with.
 		return fmt.Errorf("unsupported scheme %q", scheme)
 	}
+
 	return nil
 }
 
-const fileScheme = "file://"
-const httpScheme = "http://"
-const httpsScheme = "https://"
-const sshScheme = "ssh://"
+const (
+	fileScheme  = "file://"
+	httpScheme  = "http://"
+	httpsScheme = "https://"
+	sshScheme   = "ssh://"
+)
 
 func extractScheme(s string) (string, string) {
 	for _, prefix := range []string{sshScheme, httpsScheme, httpScheme, fileScheme} {
@@ -340,20 +362,24 @@ func extractScheme(s string) (string, string) {
 			return prefix, rest
 		}
 	}
+
 	return "", s
 }
 
+var userRegexp = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9-]*)@`)
+
 func extractUsername(s string) (string, string) {
-	var userRegexp = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9-]*)@`)
 	if m := userRegexp.FindStringSubmatch(s); m != nil {
 		username := m[1] + "@"
 		return username, s[len(username):]
 	}
+
 	return "", s
 }
 
 func isStandardGithubHost(s string) bool {
 	lowerCased := strings.ToLower(s)
+
 	return strings.HasPrefix(lowerCased, "github.com/") ||
 		strings.HasPrefix(lowerCased, "github.com:")
 }
@@ -364,6 +390,7 @@ func trimPrefixIgnoreCase(s, prefix string) (string, bool) {
 	if len(prefix) <= len(s) && strings.ToLower(s[:len(prefix)]) == prefix {
 		return s[len(prefix):], true
 	}
+
 	return s, false
 }
 
@@ -376,6 +403,7 @@ func findPathSeparator(hostPath string, acceptSCP bool) int {
 			sepIndex = colonIndex
 		}
 	}
+
 	return sepIndex
 }
 
@@ -383,5 +411,6 @@ func normalizeGithubHostParts(scheme, username string) (string, string, string) 
 	if strings.HasPrefix(scheme, sshScheme) || username != "" {
 		return "", username, "github.com:"
 	}
+
 	return httpsScheme, "", "github.com/"
 }

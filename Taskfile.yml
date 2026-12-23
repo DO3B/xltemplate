@@ -1,26 +1,133 @@
-# https://taskfile.dev
-version: '3'
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+vars:
+  BINARY_NAME: xltemplate
+  OUTPUT_PATH: bin/xltemplate
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  LDFLAGS: -s -w -X do3b/xltemplate/cmd/version.Version={{.VERSION}}
 
 tasks:
-  build-all:
-    vars:
-      OUTPUT_PATH: bin/xltemplate
+  default:
+    desc: List available tasks
+    silent: true
     cmds:
-      - go install do3b/xltemplate
-      - for: 
+      - task --list
+
+  build:
+    desc: Build the application binary
+    cmds:
+      - go build -v -ldflags "{{.LDFLAGS}}" -o {{.OUTPUT_PATH}}{{exeExt}} do3b/xltemplate
+
+  build-all:
+    desc: Cross-compile binaries for linux, darwin, and windows (amd64 & arm64)
+    cmds:
+      - for:
           matrix:
             OS: [windows, linux, darwin]
             ARCH: [amd64, arm64]
         cmd: >
           GOOS={{.ITEM.OS}}
           GOARCH={{.ITEM.ARCH}}
-          go build -v -o
-          {{.OUTPUT_PATH}}-{{.ITEM.OS}}-{{.ITEM.ARCH}}
+          go build -v -ldflags "{{.LDFLAGS}}" -o
+          {{.OUTPUT_PATH}}-{{.ITEM.OS}}-{{.ITEM.ARCH}}{{if eq .ITEM.OS "windows"}}.exe{{end}}
           do3b/xltemplate
-  build:
-    vars:
-      OUTPUT_PATH: bin/xltemplate
+
+  clean:
+    desc: Clean build and coverage artifacts
     cmds:
-      - go install do3b/xltemplate
-      - go build -v -o {{.OUTPUT_PATH}} do3b/xltemplate
-      - chmod +x {{.OUTPUT_PATH}}
+      - rm -rf bin dist coverage.out coverage.html
+
+  test:
+    desc: Run unit tests with shuffled order and coverage
+    cmds:
+      - go test -v -shuffle=on -count=1 -coverprofile=coverage.out do3b/xltemplate/...
+
+  test:race:
+    desc: Run unit tests with race detector enabled
+    cmds:
+      - go test -v -race -shuffle=on -count=1 -coverprofile=coverage.out do3b/xltemplate/...
+
+  test:coverage:
+    desc: Display per-function coverage summary
+    deps: [test]
+    cmds:
+      - go tool cover -func=coverage.out
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet do3b/xltemplate/...
+
+  lint:
+    desc: Run golangci-lint
+    dir: xltemplate
+    cmds:
+      - golangci-lint run ./...
+
+  lint:fix:
+    desc: Run golangci-lint with auto-fix
+    dir: xltemplate
+    cmds:
+      - golangci-lint run --fix ./...
+
+  fmt:
+    desc: Format code with golangci-lint and run go vet
+    dir: xltemplate
+    cmds:
+      - golangci-lint fmt ./...
+      - go vet ./...
+
+  audit:
+    desc: Audit dependencies with govulncheck
+    dir: xltemplate
+    cmds:
+      - govulncheck ./...
+
+  check:
+    desc: Run vet, lint, test, and security audit
+    cmds:
+      - task: vet
+      - task: lint
+      - task: test
+      - task: audit
+
+  deps:install:
+    desc: Download and tidy Go module dependencies
+    dir: xltemplate
+    cmds:
+      - go mod download
+      - go mod tidy
+      - go work sync
+
+  deps:update:
+    desc: Update patch versions of dependencies
+    dir: xltemplate
+    cmds:
+      - go get -u=patch ./...
+      - go mod tidy
+      - go work sync
+
+  hooks:install:
+    desc: Install lefthook git hooks
+    cmds:
+      - lefthook install
+
+  hooks:validate:
+    desc: Validate lefthook configuration
+    cmds:
+      - lefthook validate
+
+  release:check:
+    desc: Validate GoReleaser configuration
+    cmds:
+      - goreleaser check
+
+  all:
+    desc: Clean, lint, test, and build the application
+    cmds:
+      - task: clean
+      - task: lint
+      - task: test
+      - task: build

@@ -18,6 +18,7 @@ func ClonerUsingGitExec(repoSpec *RepoSpec) error {
 	if err != nil {
 		return err
 	}
+
 	repoSpec.Dir = r.dir
 	if err = r.run("init"); err != nil {
 		return err
@@ -26,6 +27,7 @@ func ClonerUsingGitExec(repoSpec *RepoSpec) error {
 	if err = r.run("remote", "add", "origin", repoSpec.CloneSpec()); err != nil {
 		return err
 	}
+
 	ref := "HEAD"
 	if repoSpec.Ref != "" {
 		ref = repoSpec.Ref
@@ -35,12 +37,15 @@ func ClonerUsingGitExec(repoSpec *RepoSpec) error {
 	if err = r.run("fetch", "--depth=1", repoSpec.CloneSpec(), ref); err != nil {
 		return err
 	}
+
 	if err = r.run("checkout", "FETCH_HEAD"); err != nil {
 		return err
 	}
+
 	if repoSpec.Submodules {
 		return r.run("submodule", "update", "--init", "--recursive")
 	}
+
 	return nil
 }
 
