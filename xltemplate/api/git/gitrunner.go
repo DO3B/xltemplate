@@ -4,10 +4,10 @@
 package git
 
 import (
+	"context"
+	"do3b/xltemplate/api/utils"
 	"os/exec"
 	"time"
-
-	"do3b/xltemplate/api/utils"
 
 	"sigs.k8s.io/kustomize/kyaml/errors"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
@@ -21,16 +21,18 @@ type gitRunner struct {
 }
 
 // newCmdRunner returns a gitRunner if it can find the binary.
-// It also creats a temp directory for cloning repos.
+// It also creates a temp directory for cloning repos.
 func newCmdRunner(timeout time.Duration) (*gitRunner, error) {
 	gitProgram, err := exec.LookPath("git")
 	if err != nil {
 		return nil, errors.WrapPrefixf(err, "no 'git' program on path")
 	}
+
 	dir, err := filesys.NewTmpConfirmedDir()
 	if err != nil {
 		return nil, err
 	}
+
 	return &gitRunner{
 		gitProgram: gitProgram,
 		duration:   timeout,
@@ -40,9 +42,13 @@ func newCmdRunner(timeout time.Duration) (*gitRunner, error) {
 
 // run a command with a timeout.
 func (r gitRunner) run(args ...string) error {
-	//nolint: gosec
-	cmd := exec.Command(r.gitProgram, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), r.duration)
+	defer cancel()
+
+	//nolint:gosec // git binary path comes from exec.LookPath and args are fixed git subcommands plus repo URL.
+	cmd := exec.CommandContext(ctx, r.gitProgram, args...)
 	cmd.Dir = r.dir.String()
+
 	return utils.TimedCall(
 		cmd.String(),
 		r.duration,
@@ -51,6 +57,7 @@ func (r gitRunner) run(args ...string) error {
 			if err != nil {
 				return errors.WrapPrefixf(err, "failed to run '%s': %s", cmd.String(), string(out))
 			}
+
 			return err
 		})
 }

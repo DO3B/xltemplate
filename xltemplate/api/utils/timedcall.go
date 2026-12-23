@@ -11,9 +11,12 @@ import (
 // The description is used in the timeout error message.
 func TimedCall(description string, d time.Duration, fn func() error) error {
 	done := make(chan error, 1)
+
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+
 	go func() { done <- fn() }()
+
 	select {
 	case err := <-done:
 		return err

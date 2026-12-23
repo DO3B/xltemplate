@@ -1,64 +1,69 @@
+// Package build implements the xltemplate build subcommand.
 package build
 
 import (
 	"do3b/xltemplate/api/loader"
 	"do3b/xltemplate/api/templateengine"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"slices"
 
-	"github.com/imdario/mergo"
-	"github.com/roboll/helmfile/pkg/maputil"
+	"dario.cat/mergo"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v3"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
 
-type buildFlags struct {
-	Variables string
-	Source    string
-	Patterns  []string
-	Output    string
+// Options defines the configuration and CLI flags for the build command.
+type Options struct {
+	// Variables is the path to the YAML file containing template variables.
+	Variables string `yaml:"variables"`
+	// Source is the local file path or Git URL of the main template file.
+	Source string `yaml:"source"`
+	// Patterns is a list of local directories or Git URLs containing reusable template files.
+	Patterns []string `yaml:"patterns"`
+	// Output is an optional file path for the rendered output. When empty, output is written to the writer.
+	Output string `yaml:"output"`
 }
 
-// NewCmdVersion makes a new version command.
-func NewCmdVersion(fileSystem filesys.FileSystem, w io.Writer) *cobra.Command {
-	opts := buildFlags{}
+// NewCmdBuild creates a new build command configured with the provided filesystem and output writer.
+func NewCmdBuild(fileSystem filesys.FileSystem, w io.Writer) *cobra.Command {
+	opts := Options{}
 
 	cmd := cobra.Command{
-		Use:          "build",
+		Use:          "build [xltemplate.yaml]",
 		Short:        "Build a template file",
 		Long:         `Build a template file from a source file, patterns and a set of variables.`,
 		Example:      `xltemplate build xltemplate.yaml`,
 		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			xltemplateFile := buildFlags{}
-			if len(args) > 0 && args[0] != "" {
-				file, err := os.Open(args[0])
-				if err != nil {
-					fmt.Println(err)
-				}
-				defer file.Close()
-				fileinfo, err := file.Stat()
-				if err != nil {
-					fmt.Println(err)
-				}
-				filesize := fileinfo.Size()
-				buffer := make([]byte, filesize)
-				file.Read(buffer)
+		RunE: func(_ *cobra.Command, args []string) error {
+			xltemplateFile := Options{}
 
-				yaml.Unmarshal(buffer, &xltemplateFile)
+			if len(args) > 0 && args[0] != "" {
+				data, err := os.ReadFile(args[0])
+				if err != nil {
+					return fmt.Errorf("failed to read config file %q: %w", args[0], err)
+				}
+
+				if err := yaml.Unmarshal(data, &xltemplateFile); err != nil {
+					return fmt.Errorf("failed to unmarshal config file %q: %w", args[0], err)
+				}
+
 				slog.Debug("Xltemplate file content", "xltemplateFile", xltemplateFile)
 			}
 
-			// Merging the content of the xltemplate file with the command line arguments
+			// Merge config file values into CLI options so flags take precedence and patterns append.
 			if err := mergo.Merge(&opts, xltemplateFile, mergo.WithAppendSlice); err != nil {
-				slog.Error("Error merging xltemplate file with command line arguments", "error", err)
+				return fmt.Errorf("failed to merge config file with command line arguments: %w", err)
 			}
 
 			slog.Debug("Executing build command with options", "opts", opts)
+
 			return Run(opts, fileSystem, w)
 		},
 	}
@@ -67,161 +72,268 @@ func NewCmdVersion(fileSystem filesys.FileSystem, w io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&opts.Source, "source", "", "source file path to parse")
 	cmd.Flags().StringArrayVar(&opts.Patterns, "patterns", []string{}, "path to patterns directory")
 	cmd.Flags().StringVar(&opts.Output, "output", "", "output file path (optional - writes to standard output otherwise)")
+
 	return &cmd
 }
 
-func Run(opts buildFlags, fileSystem filesys.FileSystem, w io.Writer) error {
-	var err error
+// Run loads patterns, variables, and the source template specified in opts,
+// renders the result, and writes it to opts.Output or w (defaulting to os.Stdout).
+func Run(opts Options, fileSystem filesys.FileSystem, w io.Writer) error {
+	patterns, cleanups, err := loadPatterns(opts.Patterns, fileSystem)
+	defer runCleanups(cleanups)
 
-	patterns := []string{}
-	pattern_loaders := []loader.FileLoader{}
-	for _, pattern := range opts.Patterns {
-		pattern_loader, err := loader.NewLoader(
-			loader.RestrictionNone,
-			pattern,
-			fileSystem,
-		)
-		if err != nil {
-			slog.Error("Error loading patterns", "error", err)
-			return err
-		}
-
-		patterns = append(patterns, readPatternDirectory(pattern_loader.Root())...)
-		pattern_loaders = append(pattern_loaders, *pattern_loader)
-	}
-
-	variables := map[string]interface{}{}
-	if opts.Variables != "" {
-		variables, err = loadYamlFromFile(opts.Variables)
-		if err != nil {
-			slog.Error("Error loading variables", "error", err)
-			return err
-		}
-
-		if variable, exists := variables[":includes"]; exists {
-			// Convert decoded yaml value so nested map are all map[string]{interface} instead of map[interface{}]interface{}
-			slog.Debug("Includes found in variables", ":includes", variable)
-			var includedVariables []map[string]interface{}
-			if list, ok := variable.([]interface{}); ok {
-				for _, item := range list {
-					includedVariable, err := loadYamlFromFile(item.(string))
-					includedVariables = append(includedVariables, includedVariable)
-					if err != nil {
-						slog.Error("Error loading included variables", "error", err)
-						return err
-					}
-				}
-			} else {
-				slog.Error("Includes must be a list", "includes", variable)
-				panic(":includes must be a list")
-			}
-
-			for _, includedVariable := range includedVariables {
-				if err := mergo.Merge(&variables, includedVariable); err != nil {
-					slog.Error("Error merging included variables", "error", err)
-				}
-			}
-
-			delete(variables, ":includes")
-			slog.Debug("Merged variables", "variables", variables)
-		}
-	}
-
-	source := ""
-	if opts.Source != "" {
-		source_loader, err := loader.NewLoader(
-			loader.RestrictionNone,
-			opts.Source,
-			fileSystem,
-		)
-		if err != nil {
-			return err
-		}
-		b, err := source_loader.Load(source_loader.FilePath)
-		if err != nil {
-			return err
-		}
-		source = string(b)
-	}
-
-	templateEngine := templateengine.NewTemplateEngine(opts.Source, variables, source, patterns)
-	result, err := templateEngine.Parse()
-	for _, pattern_loader := range pattern_loaders {
-		pattern_loader.Cleanup()
-	}
 	if err != nil {
 		return err
 	}
 
-	var output = os.Stdout
-	if opts.Output != "" {
-		slog.Info("Writing to file", "file", opts.Output)
-		newFile, err := os.Create(opts.Output)
-		if err != nil {
-			return err
-		}
-		output = newFile
+	variables, err := loadVariables(opts.Variables)
+	if err != nil {
+		return err
 	}
 
-	output.Write([]byte(result))
+	source, sourceCleanup, err := loadSource(opts.Source, fileSystem)
+	if sourceCleanup != nil {
+		defer sourceCleanup()
+	}
+
+	if err != nil {
+		return err
+	}
+
+	templateEngine := templateengine.NewTemplateEngine(opts.Source, variables, source, patterns)
+
+	result, err := templateEngine.Parse()
+	if err != nil {
+		return err
+	}
+
+	return writeOutput(opts.Output, result, w)
+}
+
+func loadPatterns(patternSpecs []string, fileSystem filesys.FileSystem) ([]string, []func(), error) {
+	var (
+		patterns []string
+		cleanups []func()
+	)
+
+	for _, pattern := range patternSpecs {
+		patternLoader, err := loader.NewLoader(loader.RestrictionNone, pattern, fileSystem)
+		if err != nil {
+			slog.Error("Error loading patterns", "error", err)
+
+			return nil, cleanups, err
+		}
+
+		cleanups = append(cleanups, func() {
+			if err := patternLoader.Cleanup(); err != nil {
+				slog.Warn("Error cleaning up pattern loader", "error", err)
+			}
+		})
+
+		files, err := readPatternDirectory(patternLoader.Root())
+		if err != nil {
+			slog.Error("Error reading pattern directory", "path", patternLoader.Root(), "error", err)
+
+			return nil, cleanups, err
+		}
+
+		patterns = append(patterns, files...)
+	}
+
+	return patterns, cleanups, nil
+}
+
+func loadVariables(variablesPath string) (map[string]any, error) {
+	if variablesPath == "" {
+		return map[string]any{}, nil
+	}
+
+	variables, err := loadYamlFromFile(variablesPath)
+	if err != nil {
+		slog.Error("Error loading variables", "error", err)
+
+		return nil, err
+	}
+
+	rawIncludes, exists := variables[":includes"]
+	if !exists {
+		return variables, nil
+	}
+
+	slog.Debug("Includes found in variables", ":includes", rawIncludes)
+
+	if err := mergeIncludedVariables(variables, rawIncludes); err != nil {
+		return nil, err
+	}
+
+	delete(variables, ":includes")
+	slog.Debug("Merged variables", "variables", variables)
+
+	return variables, nil
+}
+
+func mergeIncludedVariables(variables map[string]any, rawIncludes any) error {
+	list, ok := rawIncludes.([]any)
+	if !ok {
+		return errors.New(":includes must be a list")
+	}
+
+	includedVariables := make([]map[string]any, 0, len(list))
+
+	for _, item := range list {
+		includePath, ok := item.(string)
+		if !ok {
+			return fmt.Errorf(":includes entry must be a string, got %T", item)
+		}
+
+		includedVariable, err := loadYamlFromFile(includePath)
+		if err != nil {
+			slog.Error("Error loading included variables", "file", includePath, "error", err)
+
+			return err
+		}
+
+		includedVariables = append(includedVariables, includedVariable)
+	}
+
+	for _, includedVariable := range includedVariables {
+		if err := mergo.Merge(&variables, includedVariable); err != nil {
+			return fmt.Errorf("failed to merge included variables: %w", err)
+		}
+	}
 
 	return nil
 }
 
-func recursivelyReadPatternDirectory(path string, dirEntry fs.DirEntry, patterns []string) []string {
-	fileInfo, err := dirEntry.Info()
-	if err != nil {
-		slog.Error("Error getting file info", "error", err)
+func loadSource(sourceSpec string, fileSystem filesys.FileSystem) (string, func(), error) {
+	if sourceSpec == "" {
+		return "", nil, nil
 	}
 
-	if fileInfo.IsDir() {
-		return append(patterns, readPatternDirectory(path+"/"+fileInfo.Name())...)
-	} else {
-		return append(patterns, path+"/"+fileInfo.Name())
+	sourceLoader, err := loader.NewLoader(loader.RestrictionNone, sourceSpec, fileSystem)
+	if err != nil {
+		return "", nil, err
+	}
+
+	cleanup := func() {
+		if err := sourceLoader.Cleanup(); err != nil {
+			slog.Warn("Error cleaning up source loader", "error", err)
+		}
+	}
+
+	b, err := sourceLoader.Load(sourceLoader.FilePath)
+	if err != nil {
+		return "", cleanup, err
+	}
+
+	return string(b), cleanup, nil
+}
+
+func writeOutput(outputPath, result string, w io.Writer) error {
+	if outputPath != "" {
+		slog.Info("Writing to file", "file", outputPath)
+
+		if err := os.WriteFile(outputPath, []byte(result), 0o600); err != nil {
+			return fmt.Errorf("failed to write output file %q: %w", outputPath, err)
+		}
+
+		return nil
+	}
+
+	if w == nil {
+		w = os.Stdout
+	}
+
+	if _, err := io.WriteString(w, result); err != nil {
+		return fmt.Errorf("failed to write output: %w", err)
+	}
+
+	return nil
+}
+
+func runCleanups(cleanups []func()) {
+	for _, cleanup := range slices.Backward(cleanups) {
+		cleanup()
 	}
 }
 
-func readPatternDirectory(path string) []string {
-	patternFolder, err := os.Open(path)
-	if err != nil {
-		slog.Error("Error opening pattern directory", "error", err)
-	}
-	defer patternFolder.Close()
-
-	patterns, err := patternFolder.ReadDir(-1)
-	if err != nil {
-		slog.Error("Error reading pattern directory", "error", err)
-	}
-
+func readPatternDirectory(root string) ([]string, error) {
 	var parsedFiles []string
-	for _, pattern := range patterns {
-		parsedFiles = recursivelyReadPatternDirectory(path, pattern, parsedFiles)
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+
+			return nil
+		}
+
+		parsedFiles = append(parsedFiles, path)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	return parsedFiles
+	return parsedFiles, nil
 }
 
-func loadYamlFromFile(filePath string) (map[string]interface{}, error) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(file)
+func loadYamlFromFile(filePath string) (map[string]any, error) {
+	//nolint:gosec // filePath is a user-supplied variables file or :includes entry.
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	var result map[string]interface{}
-	err = yaml.Unmarshal(data, &result)
-	if err != nil {
+	var result map[string]any
+	if err := yaml.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal YAML: %w", err)
 	}
 
-	result, err = maputil.CastKeysToStrings(result)
-	if err != nil {
-		return nil, fmt.Errorf("failed to cast keys to strings: %w", err)
+	if result == nil {
+		return map[string]any{}, nil
 	}
-	return result, nil
+
+	normalized, ok := normalizeYAMLValue(result).(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("expected map at root of %q", filePath)
+	}
+
+	return normalized, nil
+}
+
+// normalizeYAMLValue recursively converts map[any]any values into map[string]any
+// so decoded YAML structures work cleanly with mergo and Go templates.
+func normalizeYAMLValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		res := make(map[string]any, len(x))
+		for k, val := range x {
+			res[k] = normalizeYAMLValue(val)
+		}
+
+		return res
+	case map[any]any:
+		res := make(map[string]any, len(x))
+		for k, val := range x {
+			res[fmt.Sprint(k)] = normalizeYAMLValue(val)
+		}
+
+		return res
+	case []any:
+		res := make([]any, len(x))
+		for i, val := range x {
+			res[i] = normalizeYAMLValue(val)
+		}
+
+		return res
+	default:
+		return v
+	}
 }
